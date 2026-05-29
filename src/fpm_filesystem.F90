@@ -63,12 +63,6 @@ module fpm_filesystem
             integer(kind=c_int) :: r
         end function c_run_argv
 
-        function c_mkdir_p(path) result(r) bind(c, name="c_mkdir_p")
-            import c_char, c_int
-            character(kind=c_char), intent(in) :: path(*)
-            integer(kind=c_int) :: r
-        end function c_mkdir_p
-
         function c_spawn_argv(joined, argc, redirect) result(pid) bind(c, name="c_spawn_argv")
             import c_char, c_int
             character(kind=c_char), intent(in) :: joined(*), redirect(*)
@@ -89,6 +83,12 @@ module fpm_filesystem
             integer(kind=c_int64_t), intent(out) :: nsec
             integer(kind=c_int) :: r
         end function c_get_mtime
+
+        function c_mkdir_p(path) result(r) bind(c, name="c_mkdir_p")
+            import c_char, c_int
+            character(kind=c_char), intent(in) :: path(*)
+            integer(kind=c_int) :: r
+        end function c_mkdir_p
     end interface
 #endif
 
