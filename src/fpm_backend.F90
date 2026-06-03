@@ -25,13 +25,13 @@
 !>
 module fpm_backend
 
-use,intrinsic :: iso_fortran_env, only : stdin=>input_unit, stdout=>output_unit, stderr=>error_unit
+use,intrinsic :: iso_fortran_env, only : stdin=>input_unit, stdout=>output_unit, stderr=>error_unit, int64
 use fpm_error, only : fpm_stop, error_t
 use fpm_environment, only: has_openmp, is_bootstrap, build_threads
-use fpm_filesystem, only: basename, dirname, join_path, exists, mkdir, run, getline
+use fpm_filesystem, only: basename, dirname, join_path, exists, mkdir, run, getline, delete_file
 use fpm_model, only: fpm_model_t
-use fpm_compiler, only: drop_compile_options
-use fpm_strings, only: string_t, operator(.in.)
+use fpm_compiler, only: id_gcc, drop_compile_options
+use fpm_strings, only: string_t, operator(.in.), fnv_1a
 use fpm_targets, only: build_target_t, build_target_ptr, FPM_TARGET_OBJECT, &
                        FPM_TARGET_C_OBJECT, FPM_TARGET_ARCHIVE, FPM_TARGET_EXECUTABLE, &
                        FPM_TARGET_CPP_OBJECT, FPM_TARGET_SHARED
@@ -69,7 +69,8 @@ subroutine build_package(targets,model,verbose,dry_run,jobs)
     integer :: i, j, n_jobs, n_threads
     type(build_target_ptr), allocatable :: queue(:)
     integer, allocatable :: schedule_ptr(:), stat(:)
-    logical :: build_failed, skip_current
+    integer, allocatable :: n_unmet(:), rdep_ptr(:), rdep_idx(:)
+    logical :: build_failed
     type(string_t), allocatable :: build_dirs(:)
     type(string_t) :: temp
     type(error_t), allocatable :: error
@@ -134,55 +135,85 @@ subroutine build_package(targets,model,verbose,dry_run,jobs)
     end if
     n_threads = build_threads(n_jobs)
 
-    ! Loop over parallel schedule regions
-    do i=1,size(schedule_ptr)-1
+    ! Dependency-driven schedule: each target is built as soon as its own dependencies
+    ! are, with no barrier between schedule regions. gfortran keeps the length of a
+    ! deferred-length character function result in a static variable that all threads
+    ! share: code run from build_ready takes such results under critical (fpm_string_result)
+    call build_dependency_graph(queue, n_unmet, rdep_ptr, rdep_idx)
 
-        ! Build targets in schedule region i. gfortran keeps the length of a deferred-length
-        ! character function result in a static variable that all threads share: code run
-        ! from this loop takes such results under critical (fpm_string_result)
-        !$omp parallel do default(shared) private(skip_current) schedule(dynamic,1) num_threads(n_threads)
-        do j=schedule_ptr(i),(schedule_ptr(i+1)-1)
-
-            ! Check if build already failed
-            !$omp atomic read
-            skip_current = build_failed
-
-            if (.not.skip_current) then
-                if (.not.dry_run) call progress%compiling_status(j)
-                call build_target(model,queue(j)%ptr,verbose,dry_run, &
-                                  progress%compile_commands,stat(j))
-                if (.not.dry_run) call progress%completed_status(j,stat(j))
-            end if
-
-            ! Set global flag if this target failed to build
-            if (stat(j) /= 0) then
-                !$omp atomic write
-                build_failed = .true.
-            end if
-
-        end do
-
-        ! Check if this schedule region failed: exit with message if failed
-        if (build_failed) then
-            write(*,*)
-            do j=1,size(stat)
-                if (stat(j) /= 0) Then
-                    call print_build_log(queue(j)%ptr)
-                end if
-            end do
-            do j=1,size(stat)
-                if (stat(j) /= 0) then
-                    write(stderr,'(*(g0:,1x))') '<ERROR> Compilation failed for object "',basename(queue(j)%ptr%output_file),'"'
-                end if
-            end do
-            call fpm_stop(1,'stopping due to failed compilation')
+    !$omp parallel default(shared) num_threads(n_threads)
+    !$omp single
+    do j=1,size(queue)
+        if (n_unmet(j) == 0) then
+            !$omp task firstprivate(j)
+            call build_ready(j)
+            !$omp end task
         end if
-
     end do
+    !$omp end single
+    !$omp end parallel
+
+    ! Exit with message if any target failed
+    if (build_failed) then
+        write(*,*)
+        do j=1,size(stat)
+            if (stat(j) /= 0) Then
+                call print_build_log(queue(j)%ptr)
+            end if
+        end do
+        do j=1,size(stat)
+            if (stat(j) /= 0) then
+                write(stderr,'(*(g0:,1x))') '<ERROR> Compilation failed for object "',basename(queue(j)%ptr%output_file),'"'
+            end if
+        end do
+        call fpm_stop(1,'stopping due to failed compilation')
+    end if
 
     if (.not.dry_run) call progress%success()
     call progress%dump_commands(error)
     if (allocated(error)) call fpm_stop(1,'error writing compile_commands.json: '//trim(error%message))
+
+contains
+
+    !> Build queued target j, whose dependencies are built, then start each dependent
+    !> whose last dependency it was. After a failure, nothing new is started
+    recursive subroutine build_ready(j)
+        integer, intent(in) :: j
+
+        integer :: e, k, n_left
+        logical :: skip_current
+
+        ! Check if build already failed
+        !$omp atomic read
+        skip_current = build_failed
+        if (skip_current) return
+
+        if (.not.dry_run) call progress%compiling_status(j)
+        call build_target(model,queue(j)%ptr,verbose,dry_run, &
+                progress%compile_commands,stat(j))
+        if (.not.dry_run) call progress%completed_status(j,stat(j))
+
+        ! Set global flag if this target failed to build
+        if (stat(j) /= 0) then
+            !$omp atomic write
+            build_failed = .true.
+            return
+        end if
+
+        do e=rdep_ptr(j),rdep_ptr(j+1)-1
+            k = rdep_idx(e)
+            !$omp atomic capture
+            n_unmet(k) = n_unmet(k) - 1
+            n_left = n_unmet(k)
+            !$omp end atomic
+            if (n_left == 0) then
+                !$omp task firstprivate(k)
+                call build_ready(k)
+                !$omp end task
+            end if
+        end do
+
+    end subroutine build_ready
 
 end subroutine build_package
 
@@ -327,6 +358,65 @@ subroutine schedule_targets(queue, schedule_ptr, targets)
 end subroutine schedule_targets
 
 
+!> Count the queued dependencies of each queued target in `n_unmet`, and list the
+!> queued dependents of each target `m` in `rdep_idx(rdep_ptr(m):rdep_ptr(m+1)-1)`
+subroutine build_dependency_graph(queue, n_unmet, rdep_ptr, rdep_idx)
+    type(build_target_ptr), intent(in) :: queue(:)
+    integer, allocatable, intent(out) :: n_unmet(:), rdep_ptr(:), rdep_idx(:)
+
+    integer :: n, k, d, m
+    integer, allocatable :: fill(:)
+
+    n = size(queue)
+    do k = 1, n
+        queue(k)%ptr%queue_index = k
+    end do
+
+    allocate(n_unmet(n), source=0)
+    allocate(rdep_ptr(n+1), source=0)
+    do k = 1, n
+        do d = 1, size(queue(k)%ptr%dependencies)
+            m = queued(queue(k)%ptr%dependencies(d)%ptr)
+            if (m > 0) then
+                n_unmet(k) = n_unmet(k) + 1
+                rdep_ptr(m+1) = rdep_ptr(m+1) + 1
+            end if
+        end do
+    end do
+
+    rdep_ptr(1) = 1
+    do k = 1, n
+        rdep_ptr(k+1) = rdep_ptr(k) + rdep_ptr(k+1)
+    end do
+    allocate(rdep_idx(rdep_ptr(n+1)-1))
+    fill = rdep_ptr(1:n)
+    do k = 1, n
+        do d = 1, size(queue(k)%ptr%dependencies)
+            m = queued(queue(k)%ptr%dependencies(d)%ptr)
+            if (m > 0) then
+                rdep_idx(fill(m)) = k
+                fill(m) = fill(m) + 1
+            end if
+        end do
+    end do
+
+contains
+
+    !> Queue position of a target, or 0 if it is not queued
+    integer function queued(target)
+        type(build_target_t), intent(in), target :: target
+
+        queued = target%queue_index
+        if (queued < 1 .or. queued > n) then
+            queued = 0
+        else if (.not.associated(queue(queued)%ptr, target)) then
+            queued = 0
+        end if
+    end function queued
+
+end subroutine build_dependency_graph
+
+
 !> Call compile/link command for a single target.
 !>
 !> If successful, also caches the target digest to disk.
@@ -341,7 +431,15 @@ subroutine build_target(model,target,verbose,dry_run,table,stat)
     integer, intent(out) :: stat
 
     integer :: fh
+    logical :: interface_aware, unchanged
     character(len=:), allocatable :: link_flags
+
+    ! gfortran rewrites a .mod file only when the module interface changes, so an object
+    ! whose source and whose dependencies' interfaces are unchanged needs no recompile,
+    ! even if a dependency was recompiled. Other compilers keep the full cascade
+    interface_aware = .not.dry_run .and. target%target_type == FPM_TARGET_OBJECT &
+            .and. model%compiler%id == id_gcc
+    unchanged = .false.
 
     ! Check and create the output directory under one lock, so two threads never
     ! both create it: on Windows, mkdir fails if the directory already exists
@@ -354,8 +452,13 @@ subroutine build_target(model,target,verbose,dry_run,table,stat)
     select case(target%target_type)
 
     case (FPM_TARGET_OBJECT)
-        call model%compiler%compile_fortran(target%source%file_name, target%output_file, &
-            & target%compile_flags, target%output_log_file, stat, table, dry_run)
+        if (interface_aware) unchanged = object_can_skip(target)
+        if (unchanged) then
+            stat = 0
+        else
+            call model%compiler%compile_fortran(target%source%file_name, target%output_file, &
+                & target%compile_flags, target%output_log_file, stat, table, dry_run)
+        end if
 
     case (FPM_TARGET_C_OBJECT)
         call model%compiler%compile_c(target%source%file_name, target%output_file, &
@@ -389,7 +492,157 @@ subroutine build_target(model,target,verbose,dry_run,table,stat)
         close(fh)
     end if
 
+    if (interface_aware .and. .not.unchanged) call record_interfaces(target, stat == 0)
+
 end subroutine build_target
+
+
+!> Whether an object queued for rebuild can keep its output: true only if it was last
+!> compiled from the same source and against the same dependency module interfaces.
+!> The record `<object>.iface` holds the source digest, the fingerprint of the
+!> dependencies' interfaces and the fingerprint of the modules the object provides
+logical function object_can_skip(target) result(can_skip)
+    type(build_target_t), intent(in) :: target
+
+    integer(int64) :: record(3), deps
+    logical :: ok
+
+    can_skip = .false.
+    if (.not.allocated(target%source) .or. .not.exists(target%output_file)) return
+
+    call read_record(target%output_file, record, ok)
+    if (.not.ok .or. record(1) /= target%source%digest) return
+
+    deps = deps_fingerprint(target, ok)
+    if (ok) can_skip = record(2) == deps
+
+end function object_can_skip
+
+
+!> Write the interface record of a compiled object, or delete it if the compile failed
+!> or a fingerprint cannot be taken, which forces a rebuild of the object and its dependents
+subroutine record_interfaces(target, compiled)
+    type(build_target_t), intent(in) :: target
+    logical, intent(in) :: compiled
+
+    integer(int64) :: deps, mods
+    integer :: fh
+    logical :: ok
+
+    ok = compiled .and. allocated(target%source)
+    if (ok) deps = deps_fingerprint(target, ok)
+    if (ok) mods = module_fingerprint(target, ok)
+    if (ok) then
+        open(newunit=fh,file=target%output_file//'.iface',status='unknown')
+        write(fh,*) target%source%digest, deps, mods
+        close(fh)
+    else
+        call delete_file(target%output_file//'.iface')
+    end if
+
+end subroutine record_interfaces
+
+
+!> Read the interface record of an object. `ok` is false if it is missing or unreadable
+subroutine read_record(object, record, ok)
+    character(*), intent(in) :: object
+    integer(int64), intent(out) :: record(3)
+    logical, intent(out) :: ok
+
+    integer :: fh, ios
+
+    ok = .false.
+    open(newunit=fh,file=object//'.iface',status='old',action='read',iostat=ios)
+    if (ios /= 0) return
+    read(fh,*,iostat=ios) record
+    close(fh)
+    ok = ios == 0
+
+end subroutine read_record
+
+
+!> Hash of the module files (`.mod`, and `.smod` for submodules) an object provides.
+!> `ok` is false if a `.mod` file cannot be read
+integer(int64) function module_fingerprint(target, ok) result(fp)
+    type(build_target_t), intent(in) :: target
+    logical, intent(out) :: ok
+
+    character(:), allocatable :: mod_base
+    integer :: i
+
+    fp = 0
+    ok = .true.
+    if (.not.allocated(target%source%modules_provided)) return
+
+    do i=1,size(target%source%modules_provided)
+
+        ! Build threads share deferred-length function results: see build_package
+        !$omp critical (fpm_string_result)
+        mod_base = join_path(target%output_dir, target%source%modules_provided(i)%s)
+        !$omp end critical (fpm_string_result)
+
+        call hash_file(mod_base//'.mod', fp, ok)
+        if (.not.ok) return
+
+        ! Submodules use the private entities of their ancestor, which are only in .smod
+        if (exists(mod_base//'.smod')) then
+            call hash_file(mod_base//'.smod', fp, ok)
+            if (.not.ok) return
+        end if
+
+    end do
+
+end function module_fingerprint
+
+
+!> Hash of the recorded module fingerprints of the dependencies of an object.
+!> `ok` is false if a dependency is not a Fortran object or has no record
+integer(int64) function deps_fingerprint(target, ok) result(fp)
+    type(build_target_t), intent(in) :: target
+    logical, intent(out) :: ok
+
+    integer(int64) :: record(3)
+    character(8) :: bytes
+    integer :: i
+
+    fp = 0
+    ok = .true.
+    do i=1,size(target%dependencies)
+        associate(dependency => target%dependencies(i)%ptr)
+            ok = dependency%target_type == FPM_TARGET_OBJECT
+            if (ok) call read_record(dependency%output_file, record, ok)
+            if (.not.ok) return
+            bytes = transfer(record(3), bytes)
+            fp = fnv_1a(bytes, fp)
+        end associate
+    end do
+
+end function deps_fingerprint
+
+
+!> Update a hash with the bytes of a file
+subroutine hash_file(path, fp, ok)
+    character(*), intent(in) :: path
+    integer(int64), intent(inout) :: fp
+    logical, intent(out) :: ok
+
+    character(:), allocatable :: bytes
+    integer :: fh, ios, n
+
+    ok = .false.
+    open(newunit=fh,file=path,access='stream',form='unformatted',status='old', &
+            action='read',iostat=ios)
+    if (ios /= 0) return
+    inquire(unit=fh,size=n)
+    allocate(character(len=max(n,0)) :: bytes)
+    read(fh,iostat=ios) bytes
+    close(fh)
+    if (n < 0 .or. ios /= 0) return
+
+    fp = fnv_1a(bytes, fp)
+    ok = .true.
+
+end subroutine hash_file
 
 
 !> Read and print the build log for target
