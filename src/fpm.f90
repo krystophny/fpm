@@ -246,7 +246,8 @@ subroutine build_model(model, settings, package_config, error)
         if (len(lib_dirs(i)%s) == 0) cycle
         call add_sources_from_dir(model%packages(i)%sources, lib_dirs(i)%s, FPM_SCOPE_LIB, &
             with_f_ext=model%packages(i)%preprocess%suffixes, error=error, &
-            preprocess=model%packages(i)%preprocess, include_dirs=model%include_dirs)
+            preprocess=model%packages(i)%preprocess, include_dirs=model%include_dirs, &
+            build_dir=settings%build_dir)
         if (allocated(error)) return
     end do
 
@@ -269,7 +270,8 @@ subroutine build_model(model, settings, package_config, error)
         call add_sources_from_dir(model%packages(1)%sources,'app', FPM_SCOPE_APP, &
                                    with_executables=.true., with_f_ext=model%packages(1)%preprocess%suffixes,&
                                    error=error,preprocess=model%packages(1)%preprocess, &
-                                   include_dirs=model%include_dirs)
+                                   include_dirs=model%include_dirs, &
+                                   build_dir=settings%build_dir)
 
         if (allocated(error)) then
             return
@@ -281,7 +283,8 @@ subroutine build_model(model, settings, package_config, error)
                                   with_executables=.true., &
                                   with_f_ext=model%packages(1)%preprocess%suffixes,error=error,&
                                   preprocess=model%packages(1)%preprocess, &
-                                  include_dirs=model%include_dirs)
+                                  include_dirs=model%include_dirs, &
+                                   build_dir=settings%build_dir)
 
         if (allocated(error)) then
             return
@@ -293,7 +296,8 @@ subroutine build_model(model, settings, package_config, error)
                                   with_executables=.true., &
                                   with_f_ext=model%packages(1)%preprocess%suffixes,error=error,&
                                   preprocess=model%packages(1)%preprocess, &
-                                  include_dirs=model%include_dirs)
+                                  include_dirs=model%include_dirs, &
+                                   build_dir=settings%build_dir)
 
         if (allocated(error)) then
             return
@@ -305,7 +309,8 @@ subroutine build_model(model, settings, package_config, error)
                                      auto_discover=auto_exe, &
                                      with_f_ext=model%packages(1)%preprocess%suffixes, &
                                      error=error,preprocess=model%packages(1)%preprocess, &
-                                     include_dirs=model%include_dirs)
+                                     include_dirs=model%include_dirs, &
+                                   build_dir=settings%build_dir)
 
         if (allocated(error)) then
             return
@@ -317,7 +322,8 @@ subroutine build_model(model, settings, package_config, error)
                                      auto_discover=auto_example, &
                                      with_f_ext=model%packages(1)%preprocess%suffixes, &
                                      error=error,preprocess=model%packages(1)%preprocess, &
-                                     include_dirs=model%include_dirs)
+                                     include_dirs=model%include_dirs, &
+                                   build_dir=settings%build_dir)
 
         if (allocated(error)) then
             return
@@ -329,7 +335,8 @@ subroutine build_model(model, settings, package_config, error)
                                      auto_discover=auto_test, &
                                      with_f_ext=model%packages(1)%preprocess%suffixes, &
                                      error=error,preprocess=model%packages(1)%preprocess, &
-                                     include_dirs=model%include_dirs)
+                                     include_dirs=model%include_dirs, &
+                                   build_dir=settings%build_dir)
 
         if (allocated(error)) then
             return
