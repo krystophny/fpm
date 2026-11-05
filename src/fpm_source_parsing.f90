@@ -30,7 +30,7 @@ use fpm_filesystem, only: read_lines, read_lines_expanded, exists, join_path, pa
 implicit none
 
 private
-public :: parse_f_source, parse_c_source, parse_use_statement
+public :: parse_f_source, parse_c_source, parse_use_statement, add_includes_to_digest
 
 type :: cpp_block
     ! Nested block total depth
