@@ -27,17 +27,16 @@ module fpm_backend
 
 use,intrinsic :: iso_fortran_env, only : stdin=>input_unit, stdout=>output_unit, stderr=>error_unit, int64
 use fpm_error, only : fpm_stop, error_t
-use fpm_environment, only: has_openmp, build_threads
+use fpm_environment, only: has_openmp, is_bootstrap, build_threads
 use fpm_filesystem, only: basename, dirname, join_path, exists, mkdir, run, getline, delete_file
 use fpm_model, only: fpm_model_t
+use fpm_compiler, only: id_gcc, drop_compile_options
 use fpm_strings, only: string_t, operator(.in.), fnv_1a
-use fpm_compiler, only: id_gcc
 use fpm_targets, only: build_target_t, build_target_ptr, FPM_TARGET_OBJECT, &
                        FPM_TARGET_C_OBJECT, FPM_TARGET_ARCHIVE, FPM_TARGET_EXECUTABLE, &
                        FPM_TARGET_CPP_OBJECT, FPM_TARGET_SHARED
 use fpm_backend_output
 use fpm_compile_commands, only: compile_command_table_t
-use fpm_source_parsing, only: add_include_digest
 implicit none
 
 private
@@ -72,7 +71,7 @@ subroutine build_package(targets,model,verbose,dry_run,jobs)
     integer, allocatable :: schedule_ptr(:), stat(:)
     integer, allocatable :: n_unmet(:), rdep_ptr(:), rdep_idx(:)
     logical :: build_failed
-    type(string_t), allocatable :: build_dirs(:), visited(:)
+    type(string_t), allocatable :: build_dirs(:)
     type(string_t) :: temp
     type(error_t), allocatable :: error
 
@@ -91,17 +90,6 @@ subroutine build_package(targets,model,verbose,dry_run,jobs)
 
     do i = 1, size(build_dirs)
        if (.not.dry_run) call mkdir(build_dirs(i)%s,verbose)
-    end do
-
-    ! Included files can change while the sources including them do not
-    do i = 1, size(targets)
-        if (.not.allocated(targets(i)%ptr%source)) cycle
-        if (.not.allocated(targets(i)%ptr%source%include_dependencies)) cycle
-        if (size(targets(i)%ptr%source%include_dependencies) == 0) cycle
-        allocate(visited(0))
-        call add_include_digest(targets(i)%ptr%source%file_name, model%include_dirs, &
-                targets(i)%ptr%source%digest, visited)
-        deallocate(visited)
     end do
 
     ! Perform depth-first topological sort of targets
@@ -136,9 +124,14 @@ subroutine build_package(targets,model,verbose,dry_run,jobs)
     ! Number of threads that build targets
     n_jobs = 0
     if (present(jobs)) n_jobs = jobs
-    if (n_jobs > 1 .and. .not.has_openmp() .and. .not.dry_run) then
-        write(stderr,'(a,i0,a)') '<WARNING> --jobs ',n_jobs,' ignored: this fpm was built without OpenMP,'// &
-                                 ' so it builds one target at a time'
+    if (n_jobs > 1 .and. .not.dry_run) then
+        if (is_bootstrap()) then
+            write(stderr,'(a,i0,a)') '<WARNING> --jobs ',n_jobs,' ignored: this is a bootstrap fpm,'// &
+                                     ' so it builds one target at a time'
+        else if (.not.has_openmp()) then
+            write(stderr,'(a,i0,a)') '<WARNING> --jobs ',n_jobs,' ignored: this fpm was built without OpenMP,'// &
+                                     ' so it builds one target at a time'
+        end if
     end if
     n_threads = build_threads(n_jobs)
 
@@ -439,6 +432,7 @@ subroutine build_target(model,target,verbose,dry_run,table,stat)
 
     integer :: fh
     logical :: interface_aware, unchanged
+    character(len=:), allocatable :: link_flags
 
     ! gfortran rewrites a .mod file only when the module interface changes, so an object
     ! whose source and whose dependencies' interfaces are unchanged needs no recompile,
@@ -475,8 +469,11 @@ subroutine build_target(model,target,verbose,dry_run,table,stat)
             & target%compile_flags, target%output_log_file, stat, table, dry_run)
 
     case (FPM_TARGET_EXECUTABLE)
-        call model%compiler%link(target%output_file, &
-            & target%compile_flags//" "//target%link_flags, target%output_log_file, stat, dry_run)
+        ! Executables link in parallel: see run_argv
+        !$omp critical (fpm_string_result)
+        link_flags = target%compile_flags//drop_compile_options(target%link_flags, target%compile_flags)
+        !$omp end critical (fpm_string_result)
+        call model%compiler%link(target%output_file, link_flags, target%output_log_file, stat, dry_run)
 
     case (FPM_TARGET_ARCHIVE)
         call model%archiver%make_archive(target%output_file, target%link_objects, &

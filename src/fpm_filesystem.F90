@@ -111,6 +111,7 @@ function basename(path,suffix) result (base)
 
     character(:), allocatable :: file_parts(:)
     logical :: with_suffix
+    integer :: idot
 
     if (.not.present(suffix)) then
         with_suffix = .true.
@@ -125,9 +126,10 @@ function basename(path,suffix) result (base)
        base = ''
     endif
     if(.not.with_suffix)then
-        call split(base,file_parts,delimiters='.')
-        if(size(file_parts)>=2)then
-           base = trim(file_parts(size(file_parts)-1))
+        ! Only remove the last suffix: "my.prog.f90" -> "my.prog"
+        idot = index(base, '.', back=.true.)
+        if(idot>1)then
+           base = base(:idot-1)
         endif
     endif
 
@@ -562,7 +564,7 @@ subroutine mkdir(dir, echo)
 #ifndef FPM_BOOTSTRAP
             echo_local = .true.
             if (present(echo)) echo_local = echo
-            if (echo_local) print *, '+ ', 'mkdir -p ' // dir
+            if (echo_local) print '(a)', ' + mkdir -p ' // dir
             stat = c_mkdir_p(dir(1:len_trim(dir))//c_null_char)
 #else
             call run('mkdir -p ' // dir, exitstat=stat,echo=echo,verbose=.false.)
@@ -610,8 +612,7 @@ recursive subroutine list_files(dir, files, recurse)
 
     dir_handle = c_opendir(dir(1:len_trim(dir))//c_null_char)
     if (.not. c_associated(dir_handle)) then
-        print *, 'c_opendir() failed'
-        error stop
+        call fpm_stop(1, 'c_opendir() failed')
     end if
 
     i = 0
@@ -642,8 +643,7 @@ recursive subroutine list_files(dir, files, recurse)
     r = c_closedir(dir_handle)
 
     if (r /= 0) then
-        print *, 'c_closedir() failed'
-        error stop
+        call fpm_stop(1, 'c_closedir() failed')
     end if
 
     if (i > 0) then
@@ -1215,13 +1215,16 @@ subroutine run(cmd,echo,exitstat,verbose,redirect)
         end if
     end if
 
-    if(echo_local) print *, '+ ', cmd !//redirect_str
+    if(echo_local) print '(a)', ' + '//cmd !//redirect_str
 
     stat = 0
     ! The shell forks, which is not safe from several OpenMP threads at once
     !$omp critical (run_command)
     call execute_command_line(cmd//redirect_str, exitstat=stat,cmdstat=cmdstat,cmdmsg=cmdmsg)
     !$omp end critical (run_command)
+
+    ! NAG returns the raw wait status, in which a program that exits with n reads n*256
+    if (os_is_unix() .and. stat > 255 .and. modulo(stat, 256) == 0) stat = stat / 256
 
     ! Explain a missing program only when the command could not be launched -- Unix
     ! cmdstat/=0 "Invalid command line", Windows cmdstat==0 but cmd.exe exit 9009 -- and
@@ -1349,7 +1352,7 @@ subroutine run_argv(args,echo,exitstat,verbose,redirect)
         end if
     end if
 
-    if(echo_local) print *, '+ ', command
+    if(echo_local) print '(a)', ' + '//command
 
     if (size(args) < 1) then
         stat = 0
@@ -1564,7 +1567,7 @@ end subroutine os_delete_dir
            if (stat /= 0) exit
            output = output//output_line//' '
         end do
-        if (is_verbose) print *, output
+        if (is_verbose) print '(a)', ' '//output
         close(unit, status='delete')
     end
 

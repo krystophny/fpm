@@ -23,7 +23,7 @@
 !> ``fpm-help`` and ``fpm --list`` help pages below to make sure the help output
 !> is complete and consistent as well.
 module fpm_command_line
-use fpm_environment,  only : get_os_type, get_env, has_openmp, build_threads, &
+use fpm_environment,  only : get_os_type, get_env, has_openmp, is_bootstrap, build_threads, &
                              OS_UNKNOWN, OS_LINUX, OS_MACOS, OS_WINDOWS, &
                              OS_CYGWIN, OS_SOLARIS, OS_FREEBSD, OS_OPENBSD, OS_NAME
 use M_CLI2,           only : set_args, lget, sget, unnamed, remaining, specified
@@ -289,19 +289,23 @@ contains
 
         ! Get current release version
         version = fpm_version()
-        version_s = version%s()
+        version_s = version%s()//', alpha'
+        if (is_bootstrap()) version_s = version_s//' (bootstrap)'
 
         ! Number of threads a build uses by default (FPM_JOBS, else the OpenMP default).
         ! Read FPM_JOBS also without OpenMP, so that an invalid value always stops fpm
         jobs = build_threads(parse_jobs(get_fpm_env(jobs_env, jobs_default), 'FPM_JOBS'))
-        if (has_openmp()) then
+        if (is_bootstrap()) then
+            ! A bootstrap fpm runs commands one at a time, even when built with OpenMP
+            parallel_type = 'Parallel:    no (bootstrap)'
+        else if (has_openmp()) then
             parallel_type = 'Parallel:    OpenMP, '//str(jobs)//merge(' thread ', ' threads', jobs == 1)
         else
             parallel_type = 'Parallel:    no'
         end if
 
         version_text = [character(len=80) :: &
-         &  'Version:     '//trim(version_s)//', alpha',               &
+         &  'Version:     '//version_s,                                &
          &  'Program:     fpm(1)',                                     &
          &  'Description: A Fortran package manager and build system', &
          &  'Home Page:   https://github.com/fortran-lang/fpm',        &
@@ -456,7 +460,7 @@ contains
                call get_current_directory(name, error)
                if (allocated(error)) then
                   write(stderr, '("[Error]", 1x, a)') error%message
-                  stop 1
+                  call fpm_stop(1, '')
                endif
             endif
             name=canon_path(name)
@@ -669,9 +673,10 @@ contains
         case('export')
 
             call set_args(common_args // compiler_args // '&
-                & --manifest "filename"  &
-                & --model "filename" &
-                & --dependencies "filename" ', &
+                & --manifest " " &
+                & --model " " &
+                & --dependencies " " &
+                & --config-file " " ', &
                 help_build, version_text)
             call check_no_unnamed_args('export')
 
@@ -769,7 +774,7 @@ contains
 
             if(cmdarg.ne.''.and.which('fpm-'//cmdarg).ne.'')then
                 call run('fpm-'//trim(cmdarg)//' '// get_command_arguments_quoted(),.false.)
-                stop
+                call fpm_stop(0, '')
             else
                 call set_args('&
                 & --list F&
@@ -856,7 +861,7 @@ contains
                write(stdout,'(a)')'<WARNING> *printhelp* output requested is empty'
            endif
         endif
-        stop
+        call fpm_stop(0, '')
     end subroutine printhelp
 
     subroutine set_help()

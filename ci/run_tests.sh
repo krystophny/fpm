@@ -14,14 +14,46 @@ pushd example_packages/
 rm -rf ./*/build
 
 dir=hello_world
-"$fpm" -C $dir build
-"$fpm" -C $dir run --target hello_world
-"$fpm" -C $dir/app run
+"$fpm" build -C $dir
+"$fpm" run -C $dir --target hello_world
+"$fpm" run -C $dir/app
 
 # An invalid FPM_JOBS stops fpm with an error
 EXIT_CODE=0
-FPM_JOBS=two "$fpm" build -C $dir || EXIT_CODE=$?
+jobs_out=$(FPM_JOBS=two "$fpm" build -C $dir 2>&1) || EXIT_CODE=$?
 test $EXIT_CODE -eq 1
+# fpm prints only its own message when it stops: no stop code or IEEE exception summary (#1411)
+test "$(wc -l <<< "$jobs_out")" -eq 1
+[[ "$jobs_out" == "<ERROR> "* ]]
+list_err=$("$fpm" list 2>&1 >/dev/null)
+test -z "$list_err"
+
+# fpm export writes each requested file, and nothing else
+rm -f $dir/manifest.json $dir/model.json $dir/dependencies.json $dir/filename
+"$fpm" export -C $dir --manifest manifest.json
+test -f $dir/manifest.json
+test ! -e $dir/filename
+"$fpm" export -C $dir --model model.json --dependencies dependencies.json
+test -f $dir/model.json
+test -f $dir/dependencies.json
+test ! -e $dir/filename
+rm $dir/manifest.json $dir/model.json $dir/dependencies.json
+
+# --verbose prints long flags and commands on one line, however fpm was compiled (#1405)
+long_macro=FPM_VERBOSE_LINE_$(printf '%0100d' 0)
+verbose_on_one_line() {
+   grep -q "^ <INFO> COMPILER OPTIONS: .*-D$long_macro" <<< "$1" &&
+   grep -q "^ + .*-D$long_macro" <<< "$1"
+}
+verbose_out=$("$fpm" build -C $dir --verbose --flag "-D$long_macro")
+echo "$verbose_out"
+verbose_on_one_line "$verbose_out"
+# The check must reject the same output wrapped at 80 columns, as flang and Intel printed it
+wrapped_out=$(awk '{ while (length($0) > 80) { print substr($0, 1, 80); $0 = " " substr($0, 81) } print }' <<< "$verbose_out")
+if verbose_on_one_line "$wrapped_out"; then
+  echo "The --verbose check does not catch output wrapped at 80 columns"
+  exit 1
+fi
 
 pushd hello_fpm
 "$fpm" build
@@ -178,10 +210,13 @@ pushd program_with_cpp_guarded_module
 "$fpm" run 
 popd
 
-pushd link_executable
-"$fpm" build
-"$fpm" run --target gomp_test
-popd
+# link_executable links gomp, GCC's OpenMP runtime
+if [[ "$FPM_FC" != *flang* ]]; then
+   pushd link_executable
+   "$fpm" build
+   "$fpm" run --target gomp_test
+   popd
+fi
 
 pushd fortran_includes
 "$fpm" build
@@ -389,6 +424,9 @@ bash "../ci/test_features.sh" "$fpm"
 
 # Test incremental rebuilds after failed or partial builds
 bash "../ci/test_incremental_rebuild.sh" "$fpm"
+
+# Preserve dots in executable names in both list-output paths
+bash "../ci/test_dotted_executable_names.sh" "$fpm"
 
 # Test archives and executables made in parallel
 bash "../ci/test_parallel_link.sh" "$fpm"

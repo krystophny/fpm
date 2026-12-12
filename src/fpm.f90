@@ -56,6 +56,7 @@ subroutine build_model(model, settings, package_config, error)
     logical :: has_cpp
     logical :: duplicates_found, auto_exe, auto_example, auto_test
     type(string_t) :: include_dir
+    type(string_t), allocatable :: lib_dirs(:)
     
     ! Large variables -> safer on heap
     allocate(package,dependency_config,dependency,target_platform)
@@ -95,10 +96,10 @@ subroutine build_model(model, settings, package_config, error)
     ! Print enabled features/profile in verbose mode
     if (settings%verbose) then
         if (allocated(settings%features)) then  
-            if (size(settings%features)>0) print *, '+ features: [', string_cat(settings%features,','),']'
+            if (size(settings%features)>0) print '(a)', ' + features: ['//string_cat(settings%features,',')//']'
         end if
         if (allocated(settings%profile)) then
-            print *, '+ profile: ', settings%profile
+            print '(a)', ' + profile: '//settings%profile
         end if
     end if
 
@@ -139,6 +140,10 @@ subroutine build_model(model, settings, package_config, error)
     end if
 
     allocate(model%packages(model%deps%ndep))
+    allocate(lib_dirs(model%deps%ndep))
+    do i = 1, size(lib_dirs)
+        lib_dirs(i)%s = ""
+    end do
     
     ! The current configuration may not have preprocessing, but some of its features may. 
     ! This means there will be directives that need to be considered even if not currently 
@@ -194,12 +199,7 @@ subroutine build_model(model, settings, package_config, error)
 
                 if (allocated(manifest%library%source_dir)) then
                     lib_dir = join_path(dep%proj_dir, manifest%library%source_dir)
-                    if (is_dir(lib_dir)) then
-                        call add_sources_from_dir(model%packages(i)%sources, lib_dir, FPM_SCOPE_LIB, &
-                            with_f_ext=model%packages(i)%preprocess%suffixes, error=error, &
-                            preprocess=model%packages(i)%preprocess, build_dir=settings%build_dir)
-                        if (allocated(error)) exit
-                    end if
+                    if (is_dir(lib_dir)) lib_dirs(i)%s = lib_dir
                 end if
 
                 if (allocated(manifest%library%include_dir)) then
@@ -233,6 +233,17 @@ subroutine build_model(model, settings, package_config, error)
     end do
     if (allocated(error)) return
 
+    ! Parse the library sources once the include directories of all packages are known,
+    ! so that the source digests cover the files they include
+    do i = 1, model%deps%ndep
+        if (len(lib_dirs(i)%s) == 0) cycle
+        call add_sources_from_dir(model%packages(i)%sources, lib_dirs(i)%s, FPM_SCOPE_LIB, &
+            with_f_ext=model%packages(i)%preprocess%suffixes, error=error, &
+            preprocess=model%packages(i)%preprocess, include_dirs=model%include_dirs, &
+            build_dir=settings%build_dir)
+        if (allocated(error)) return
+    end do
+
     ! Add optional flags
     if (has_cpp) call set_cpp_preprocessor_flags(model%compiler%id, model%fortran_compile_flags)
 
@@ -251,7 +262,9 @@ subroutine build_model(model, settings, package_config, error)
     if (is_dir('app') .and. auto_exe) then
         call add_sources_from_dir(model%packages(1)%sources,'app', FPM_SCOPE_APP, &
                                    with_executables=.true., with_f_ext=model%packages(1)%preprocess%suffixes,&
-                                   error=error,preprocess=model%packages(1)%preprocess, build_dir=settings%build_dir)
+                                   error=error,preprocess=model%packages(1)%preprocess, &
+                                   include_dirs=model%include_dirs, &
+                                   build_dir=settings%build_dir)
 
         if (allocated(error)) then
             return
@@ -262,7 +275,9 @@ subroutine build_model(model, settings, package_config, error)
         call add_sources_from_dir(model%packages(1)%sources,'example', FPM_SCOPE_EXAMPLE, &
                                   with_executables=.true., &
                                   with_f_ext=model%packages(1)%preprocess%suffixes,error=error,&
-                                  preprocess=model%packages(1)%preprocess, build_dir=settings%build_dir)
+                                  preprocess=model%packages(1)%preprocess, &
+                                  include_dirs=model%include_dirs, &
+                                   build_dir=settings%build_dir)
 
         if (allocated(error)) then
             return
@@ -273,7 +288,9 @@ subroutine build_model(model, settings, package_config, error)
         call add_sources_from_dir(model%packages(1)%sources,'test', FPM_SCOPE_TEST, &
                                   with_executables=.true., &
                                   with_f_ext=model%packages(1)%preprocess%suffixes,error=error,&
-                                  preprocess=model%packages(1)%preprocess, build_dir=settings%build_dir)
+                                  preprocess=model%packages(1)%preprocess, &
+                                  include_dirs=model%include_dirs, &
+                                   build_dir=settings%build_dir)
 
         if (allocated(error)) then
             return
@@ -284,7 +301,9 @@ subroutine build_model(model, settings, package_config, error)
         call add_executable_sources(model%packages(1)%sources, package%executable, FPM_SCOPE_APP, &
                                      auto_discover=auto_exe, &
                                      with_f_ext=model%packages(1)%preprocess%suffixes, &
-                                     error=error,preprocess=model%packages(1)%preprocess, build_dir=settings%build_dir)
+                                     error=error,preprocess=model%packages(1)%preprocess, &
+                                     include_dirs=model%include_dirs, &
+                                   build_dir=settings%build_dir)
 
         if (allocated(error)) then
             return
@@ -295,7 +314,9 @@ subroutine build_model(model, settings, package_config, error)
         call add_executable_sources(model%packages(1)%sources, package%example, FPM_SCOPE_EXAMPLE, &
                                      auto_discover=auto_example, &
                                      with_f_ext=model%packages(1)%preprocess%suffixes, &
-                                     error=error,preprocess=model%packages(1)%preprocess, build_dir=settings%build_dir)
+                                     error=error,preprocess=model%packages(1)%preprocess, &
+                                     include_dirs=model%include_dirs, &
+                                   build_dir=settings%build_dir)
 
         if (allocated(error)) then
             return
@@ -306,7 +327,9 @@ subroutine build_model(model, settings, package_config, error)
         call add_executable_sources(model%packages(1)%sources, package%test, FPM_SCOPE_TEST, &
                                      auto_discover=auto_test, &
                                      with_f_ext=model%packages(1)%preprocess%suffixes, &
-                                     error=error,preprocess=model%packages(1)%preprocess, build_dir=settings%build_dir)
+                                     error=error,preprocess=model%packages(1)%preprocess, &
+                                     include_dirs=model%include_dirs, &
+                                   build_dir=settings%build_dir)
 
         if (allocated(error)) then
             return
@@ -315,15 +338,15 @@ subroutine build_model(model, settings, package_config, error)
     endif
 
     if (settings%verbose) then
-        write(*,*)'<INFO> BUILD_NAME: ',model%build_prefix
-        write(*,*)'<INFO> COMPILER:  ',model%compiler%fc
-        write(*,*)'<INFO> C COMPILER:  ',model%compiler%cc
-        write(*,*)'<INFO> CXX COMPILER: ',model%compiler%cxx
-        write(*,*)'<INFO> COMPILER OPTIONS:  ', model%fortran_compile_flags
-        write(*,*)'<INFO> C COMPILER OPTIONS:  ', model%c_compile_flags
-        write(*,*)'<INFO> CXX COMPILER OPTIONS: ', model%cxx_compile_flags
-        write(*,*)'<INFO> LINKER OPTIONS:  ', model%link_flags
-        write(*,*)'<INFO> INCLUDE DIRECTORIES:  [', string_cat(model%include_dirs,','),']'
+        write(*,'(a)')' <INFO> BUILD_NAME: '//model%build_prefix
+        write(*,'(a)')' <INFO> COMPILER:  '//model%compiler%fc
+        write(*,'(a)')' <INFO> C COMPILER:  '//model%compiler%cc
+        write(*,'(a)')' <INFO> CXX COMPILER: '//model%compiler%cxx
+        write(*,'(a)')' <INFO> COMPILER OPTIONS:  '//model%fortran_compile_flags
+        write(*,'(a)')' <INFO> C COMPILER OPTIONS:  '//model%c_compile_flags
+        write(*,'(a)')' <INFO> CXX COMPILER OPTIONS: '//model%cxx_compile_flags
+        write(*,'(a)')' <INFO> LINKER OPTIONS:  '//model%link_flags
+        write(*,'(a)')' <INFO> INCLUDE DIRECTORIES:  ['//string_cat(model%include_dirs,',')//']'
     end if
 
     ! Check for invalid module names
@@ -799,7 +822,8 @@ subroutine cmd_run(settings,test)
 
                 if (exe_source%unit_scope == run_scope) then
                     write(stderr,'(A)',advance=(merge("yes","no ",modulo(jj,nCol)==0))) &
-                        & [character(len=col_width) :: basename(exe_target%output_file, suffix=.false.)]
+                        & [character(len=col_width) :: basename(exe_target%output_file, &
+                        & suffix=.not.str_ends_with(exe_target%output_file, '.exe'))]
                     jj = jj + 1
                 end if
             end if
@@ -815,7 +839,8 @@ subroutine cmd_run(settings,test)
         write(stderr,*) 'Matched names:'
         do ii=1,size(executables)
             write(stderr,'(A)',advance=(merge("yes","no ",modulo(jj,nCol)==0))) &
-                & [character(len=col_width) :: basename(executables(ii)%s, suffix=.false.)]
+                & [character(len=col_width) :: basename(executables(ii)%s, &
+                & suffix=.not.str_ends_with(executables(ii)%s, '.exe'))]
             jj = jj + 1
         end do
         write(stderr,*)
@@ -845,13 +870,14 @@ subroutine cmd_run(settings,test)
 
 end subroutine cmd_run
 
-subroutine delete_skip(is_unix)
+subroutine delete_skip(is_unix, build_dir)
     !> delete directories in the build folder, skipping dependencies
     logical, intent(in) :: is_unix
+    character(len=*), intent(in) :: build_dir
     character(len=:), allocatable :: dir
     type(string_t), allocatable :: files(:)
     integer :: i
-    call list_files('build', files, .false.)
+    call list_files(build_dir, files, .false.)
     do i = 1, size(files)
         if (is_dir(files(i)%s)) then
             dir = files(i)%s
@@ -960,8 +986,8 @@ subroutine cmd_clean(settings)
 
     ! Handle target-specific cleaning
     if (any([settings%clean_test, settings%clean_apps, settings%clean_examples])) then
-        if (.not. is_dir('build')) then
-            write (stdout, '(A)') "fpm: No build directory found."
+        if (.not. is_dir(settings%build_dir)) then
+            write (stdout, '(A)') "fpm: No build directory found: "//settings%build_dir
             return
         end if
         call delete_targets(settings, error)
@@ -972,21 +998,26 @@ subroutine cmd_clean(settings)
         return
     end if
 
-    if (is_dir('build')) then
+    if (is_dir(settings%build_dir)) then
+        ! fpm writes a .gitignore into every build directory: never delete a directory without one
+        if (.not. exists(join_path(settings%build_dir, '.gitignore'))) then
+            call fpm_stop(1, '"'//settings%build_dir//'" is not an fpm build directory (no .gitignore), not deleting it.')
+        end if
+
         ! Remove the entire build directory
         if (settings%clean_all) then
-            call os_delete_dir(os_is_unix(), 'build'); return
+            call os_delete_dir(os_is_unix(), settings%build_dir); return
         ! Remove the build directory but skip dependencies
         else if (settings%clean_skip) then
-            call delete_skip(os_is_unix()); return
+            call delete_skip(os_is_unix(), settings%build_dir); return
         end if
 
         ! Prompt to remove the build directory but skip dependencies
-        write(stdout, '(A)', advance='no') "Delete build, excluding dependencies (y/n)? "
+        write(stdout, '(A)', advance='no') "Delete "//settings%build_dir//", excluding dependencies (y/n)? "
         read(stdin, '(A1)') user_response
-        if (lower(user_response) == 'y') call delete_skip(os_is_unix())
+        if (lower(user_response) == 'y') call delete_skip(os_is_unix(), settings%build_dir)
     else
-        write (stdout, '(A)') "fpm: No build directory found."
+        write (stdout, '(A)') "fpm: No build directory found: "//settings%build_dir
     end if
 end subroutine cmd_clean
 
